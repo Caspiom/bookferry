@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 pub const DB_FILENAME: &str = "bookferry.db";
-pub const CURRENT_SCHEMA_VERSION: i32 = 2;
+pub const CURRENT_SCHEMA_VERSION: i32 = 3;
 
 /// DDL completo da versao 1 do schema SQLite.
 pub const SCHEMA_V1_DDL: &str = r#"
@@ -104,6 +104,12 @@ CREATE TABLE IF NOT EXISTS book_covers (
     mime    TEXT NOT NULL,
     data    BLOB NOT NULL
 );
+"#;
+
+/// DDL da versao 3: o scan marca como ausente (sem apagar) o livro cujo arquivo sumiu do cofre.
+/// Apagar a linha levaria junto, por `ON DELETE CASCADE`, posicao, nome e capa personalizados.
+pub const SCHEMA_V3_DDL: &str = r#"
+ALTER TABLE books ADD COLUMN missing_since_ms INTEGER NULL;
 "#;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -361,6 +367,12 @@ impl Database {
     ) -> Result<usize, rusqlite::Error> {
         let mut conn = self.lock_conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // O scan e a verdade sobre o que existe no cofre: tudo que ele nao reencontrar fica
+        // ausente (some da lista e das contagens, mas posicao/nome/capa continuam guardados).
+        tx.execute(
+            "UPDATE books SET missing_since_ms = COALESCE(missing_since_ms, ?1)",
+            params![now_ms as i64],
+        )?;
         for book in books {
             tx.execute(
                 "INSERT INTO books (book_id, partial_md5, size_bytes, title, format, mtime_ms, rel_path, updated_at_ms)
@@ -370,7 +382,8 @@ impl Database {
                     format = excluded.format,
                     mtime_ms = excluded.mtime_ms,
                     rel_path = excluded.rel_path,
-                    updated_at_ms = excluded.updated_at_ms",
+                    updated_at_ms = excluded.updated_at_ms,
+                    missing_since_ms = NULL",
                 params![
                     book.book_id.as_str(),
                     book.partial_md5,
@@ -389,7 +402,11 @@ impl Database {
 
     pub fn count_books(&self) -> Result<u64, rusqlite::Error> {
         let conn = self.lock_conn();
-        let count: i64 = conn.query_row("SELECT COUNT(*) FROM books", [], |row| row.get(0))?;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM books WHERE missing_since_ms IS NULL",
+            [],
+            |row| row.get(0),
+        )?;
         Ok(count.max(0) as u64)
     }
 
@@ -398,7 +415,7 @@ impl Database {
         conn.query_row(
             "SELECT book_id, partial_md5, size_bytes, title, format, mtime_ms, rel_path
              FROM books
-             WHERE book_id = ?1",
+             WHERE book_id = ?1 AND missing_since_ms IS NULL",
             params![book_id.as_str()],
             |row| {
                 let fmt_str: String = row.get(4)?;
@@ -429,6 +446,7 @@ impl Database {
              FROM books b
              LEFT JOIN positions p ON b.book_id = p.book_id
              LEFT JOIN book_meta m ON b.book_id = m.book_id
+             WHERE b.missing_since_ms IS NULL
              ORDER BY b.title ASC, b.book_id ASC",
         )?;
 
@@ -848,6 +866,12 @@ fn run_migrations(conn: &mut Connection) -> Result<(), rusqlite::Error> {
     if version < 2 {
         let tx = conn.transaction()?;
         tx.execute_batch(SCHEMA_V2_DDL)?;
+        tx.pragma_update(None, "user_version", 2)?;
+        tx.commit()?;
+    }
+    if version < 3 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(SCHEMA_V3_DDL)?;
         tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
         tx.commit()?;
     }
@@ -920,5 +944,88 @@ mod migration_tests {
         // Abrir de novo (ja na v2) e idempotente.
         drop(db);
         Database::open(dir.path()).expect("reabrir v2");
+    }
+
+    #[test]
+    fn v2_database_upgrades_to_v3_keeping_books_visible() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        {
+            let conn = Connection::open(dir.path().join(DB_FILENAME)).expect("v2 conn");
+            conn.execute_batch(SCHEMA_V1_DDL).expect("ddl v1");
+            conn.execute_batch(SCHEMA_V2_DDL).expect("ddl v2");
+            conn.pragma_update(None, "user_version", 2).expect("v2");
+            conn.execute(
+                "INSERT INTO books (book_id, partial_md5, size_bytes, title, format, mtime_ms, rel_path, updated_at_ms)
+                 VALUES ('0123456789abcdef0123456789abcdef-9', 'x', 9, 'Antigo', 'pdf', 1, 'hqs/antigo.pdf', 1)",
+                [],
+            )
+            .expect("book v2");
+        }
+        let db = Database::open(dir.path()).expect("open migra v2 -> v3");
+        assert_eq!(db.list_books_with_positions().expect("list").len(), 1);
+        assert_eq!(db.count_books().expect("count"), 1);
+    }
+
+    fn scanned(md5: &str, size: u64, title: &str) -> ScannedBook {
+        ScannedBook {
+            book_id: BookId::from_parts(md5, size).expect("book id"),
+            partial_md5: md5.to_string(),
+            size_bytes: size,
+            title: title.to_string(),
+            format: BookFormat::Pdf,
+            mtime_ms: 1,
+            rel_path: format!("{title}.pdf"),
+        }
+    }
+
+    #[test]
+    fn missing_book_leaves_the_list_but_keeps_progress_and_name_until_it_returns() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::open(dir.path()).expect("open");
+        let keep = scanned("0123456789abcdef0123456789abcdef", 10, "Fica");
+        let gone = scanned("fedcba9876543210fedcba9876543210", 20, "Some");
+        db.upsert_scanned_books(&[keep.clone(), gone.clone()], 100)
+            .expect("scan 1");
+        {
+            let conn = db.lock_conn();
+            conn.execute(
+                "INSERT INTO positions (book_id, device_id, hlc_canonical, hlc_wall_ms, hlc_logical, hlc_node, locator, snippet, percent, server_seq, updated_at_ms)
+                 VALUES (?1, 'd', 'h', 1, 0, 'n', 'page:3', NULL, 46.0, 1, 1)",
+                params![gone.book_id.as_str()],
+            )
+            .expect("position");
+            conn.execute(
+                "INSERT INTO book_meta (book_id, display_title, server_seq, updated_at_ms) VALUES (?1, 'Meu nome', 2, 2)",
+                params![gone.book_id.as_str()],
+            )
+            .expect("meta");
+        }
+
+        // O arquivo "Some" saiu do cofre: o scan seguinte so encontra "Fica".
+        db.upsert_scanned_books(std::slice::from_ref(&keep), 200)
+            .expect("scan 2");
+        let listed = db.list_books_with_positions().expect("list");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].title, "Fica");
+        assert_eq!(db.count_books().expect("count"), 1);
+        assert!(db.get_book_by_id(&gone.book_id).expect("get").is_none());
+        let kept_rows: i64 = db
+            .lock_conn()
+            .query_row("SELECT COUNT(*) FROM positions", [], |r| r.get(0))
+            .expect("positions");
+        assert_eq!(
+            kept_rows, 1,
+            "a posicao nao pode ser apagada junto com a lista"
+        );
+
+        // Um scan que falha antes de gravar (cofre ilegivel) nem chega aqui; ja um scan que
+        // reencontra o arquivo devolve o livro com a posicao e o nome de antes.
+        db.upsert_scanned_books(&[keep, gone.clone()], 300)
+            .expect("scan 3");
+        let listed = db.list_books_with_positions().expect("list");
+        assert_eq!(listed.len(), 2);
+        let back = listed.iter().find(|b| b.title == "Some").expect("voltou");
+        assert_eq!(back.position.as_ref().map(|p| p.percent), Some(46.0));
+        assert_eq!(back.display_title.as_deref(), Some("Meu nome"));
     }
 }

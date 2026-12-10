@@ -344,7 +344,7 @@ impl Database {
         let mut stmt = conn.prepare(
             "SELECT b.book_id FROM books b
              LEFT JOIN book_meta m ON m.book_id = b.book_id
-             WHERE m.cover_source IS NULL
+             WHERE m.cover_source IS NULL AND b.missing_since_ms IS NULL
              ORDER BY b.title ASC, b.book_id ASC",
         )?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
