@@ -1881,3 +1881,106 @@ async fn per_ip_cap_applies_to_a_non_loopback_peer() {
 
     handle.shutdown().await.unwrap();
 }
+
+// ============================================================================
+// 3b. Rescan: arquivo substituido/removido some da lista (nao fica fantasma com 404)
+// ============================================================================
+
+#[tokio::test]
+async fn rescan_hides_replaced_and_removed_files_and_restores_them_when_back() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let vault_dir = tmp.path().join("vault");
+    std::fs::create_dir_all(&vault_dir).unwrap();
+    populate_sample_vault(&vault_dir);
+
+    let handle = start(test_config(&data_dir, &vault_dir)).await.unwrap();
+    let qr = handle.pairing_payload();
+    let client = PinnedTestClient::new(
+        handle.local_addr(),
+        handle.cert_sha256(),
+        Some(handle.spki_sha256()),
+    );
+    let (_, pair_bytes) = client.pair_device(&qr.secret, "Leitor PC").await;
+    let pair: PairResponse = serde_json::from_slice(&pair_bytes).unwrap();
+    let token = &pair.token;
+
+    async fn list_ids(client: &PinnedTestClient, token: &str) -> Vec<String> {
+        let (st, list): (_, BooksListResponse) = client
+            .request_json(Method::GET, "/books", Some(token), Vec::new())
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        let mut ids: Vec<String> = list.books.into_iter().map(|b| b.book_id).collect();
+        ids.sort();
+        ids
+    }
+    async fn rescan(client: &PinnedTestClient, token: &str) -> RescanResponse {
+        let (st, resp): (_, RescanResponse) = client
+            .request_json(Method::POST, "/library/rescan", Some(token), Vec::new())
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        resp
+    }
+    async fn file_status(client: &PinnedTestClient, token: &str, id: &str) -> StatusCode {
+        client
+            .request_raw(
+                Method::GET,
+                &format!("/books/{id}/file"),
+                Some(token),
+                &[],
+                Vec::new(),
+            )
+            .await
+            .0
+    }
+
+    // Um quadrinho em "versao 1" entra na biblioteca.
+    let path = vault_dir.join("Livro Vivo.cbz");
+    let v1 = make_minimal_zip("page01.png", &[b'A'; 5000]);
+    std::fs::write(&path, &v1).unwrap();
+    assert_eq!(rescan(&client, token).await.total_books, 4);
+    let ids_v1 = list_ids(&client, token).await;
+    assert_eq!(ids_v1.len(), 4);
+
+    // Substitui o arquivo por outra versao (conteudo diferente => outro book_id).
+    let v2 = make_minimal_zip("page01.png", &[b'B'; 7000]);
+    std::fs::write(&path, &v2).unwrap();
+    let after_replace = rescan(&client, token).await;
+    assert_eq!(
+        after_replace.total_books, 4,
+        "versao antiga nao pode continuar contada"
+    );
+    let ids_v2 = list_ids(&client, token).await;
+    assert_eq!(
+        ids_v2.len(),
+        4,
+        "so existe um arquivo, so deve haver um livro dele"
+    );
+    let old_id = ids_v1
+        .iter()
+        .find(|id| !ids_v2.contains(id))
+        .unwrap()
+        .clone();
+    let new_id = ids_v2
+        .iter()
+        .find(|id| !ids_v1.contains(id))
+        .unwrap()
+        .clone();
+    assert_eq!(
+        file_status(&client, token, &old_id).await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(file_status(&client, token, &new_id).await, StatusCode::OK);
+
+    // Apagar o arquivo tira o livro da lista...
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(rescan(&client, token).await.total_books, 3);
+    assert_eq!(list_ids(&client, token).await.len(), 3);
+
+    // ...e se ele voltar (disco remontado, arquivo restaurado) ele reaparece com o mesmo id.
+    std::fs::write(&path, &v2).unwrap();
+    assert_eq!(rescan(&client, token).await.total_books, 4);
+    assert!(list_ids(&client, token).await.contains(&new_id));
+
+    handle.shutdown().await.unwrap();
+}
